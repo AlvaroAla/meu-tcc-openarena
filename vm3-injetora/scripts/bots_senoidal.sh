@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Script Acadêmico de Carga Senoidal para OpenArena - VERSÃO FINAL ESTÁVEL
-# Inclui: Rampa de aquecimento, sintaxe correta do addbot, otimização 
-# de Hunk Memory (modelo único) e rotina de limpeza automática (trap).
+# Script Acadêmico de Carga Senoidal para OpenArena - VERSÃO FINAL COM TELEMETRIA
+# Inclui: Rampa de aquecimento, sintaxe correta do addbot, otimização
+# de Hunk Memory (modelo único), exportação de métricas para o Prometheus
+# (/tmp/bots.prom) e rotina de limpeza automática (trap).
 
 set -euo pipefail
 
@@ -10,7 +11,7 @@ set -euo pipefail
 # ====================================================================
 export HOST="${HOST:-127.0.0.1}"
 export PORT="${PORT:-27960}"
-export RCON_PASS="${RCON_PASS:-admin123}"
+export RCON_PASS="${RCON_PASS:-senha_do_tcc}"
 
 export OFFSET="${OFFSET:-45}"
 export AMP="${AMP:-15}"
@@ -19,6 +20,18 @@ export MIN="${MIN:-30}"
 export MAX="${MAX:-60}"
 export STEP="${STEP:-15}"
 
+METRICS_FILE="/tmp/bots.prom"
+
+# Função para atualizar a métrica exposta ao Prometheus (escrita atômica)
+atualizar_metrica_bots() {
+    local qtd="$1"
+    printf "# TYPE openarena_bots_ativos gauge\nopenarena_bots_ativos %d\n" "$qtd" > "${METRICS_FILE}.tmp" \
+        && mv "${METRICS_FILE}.tmp" "$METRICS_FILE"
+}
+
+# Inicializa a métrica com 0 bots antes de começar
+atualizar_metrica_bots 0
+
 echo "[INFO] Conectando ao servidor -> $HOST:$PORT"
 
 # Desativa o controlador nativo do jogo (evita conflitos de injeção)
@@ -26,7 +39,7 @@ printf "\xff\xff\xff\xffrcon %s set bot_minplayers 0\n" "$RCON_PASS" | nc -u -w1
 
 CURRENT_BOTS=0
 # CRÍTICO: Mantido apenas "sarge" para evitar estouro da Hunk Memory.
-# O motor carrega a textura apenas 1 vez e clona para os 60, com nomes diferentes.
+# O motor carrega a textura apenas 1 vez e clona para os bots, com nomes diferentes.
 BOT_LIST=("sarge")
 
 # ====================================================================
@@ -38,7 +51,8 @@ cleanup() {
         printf "\xff\xff\xff\xffrcon %s kick bot_%s\n" "$RCON_PASS" "$i" | nc -u -w1 "$HOST" "$PORT" >/dev/null 2>&1 || true
         sleep 0.05
     done
-    echo "[INFO] Servidor limpo com sucesso."
+    atualizar_metrica_bots 0 || true
+    echo "[INFO] Servidor limpo e métrica zerada com sucesso."
     exit 0
 }
 trap cleanup SIGINT SIGTERM
@@ -66,13 +80,15 @@ if [ "$START_TARGET" -gt "$MAX" ]; then START_TARGET="$MAX"; fi
 echo "[INFO] FASE DE AQUECIMENTO: Injetando $START_TARGET bots (1 por segundo)..."
 for ((i=0; i<START_TARGET; i++)); do
     RANDOM_BOT=${BOT_LIST[$RANDOM % ${#BOT_LIST[@]}]}
-    # CORREÇÃO CRÍTICA DE SINTAXE: addbot <nome_bot> <skill> <team> <delay> <altname>
+    # Sintaxe: addbot <nome_bot> <skill> <team> <delay> <altname>
     printf "\xff\xff\xff\xffrcon %s addbot %s 4 free 0 bot_%s\n" "$RCON_PASS" "$RANDOM_BOT" "$i" | nc -u -w1 "$HOST" "$PORT" >/dev/null 2>&1 || true
+    atualizar_metrica_bots $((i+1))
     echo " -> Injetando bot_$i ($RANDOM_BOT) ... [$((i+1))/$START_TARGET]"
-    sleep 1 
+    sleep 1
 done
 
 CURRENT_BOTS=$START_TARGET
+atualizar_metrica_bots "$CURRENT_BOTS"
 echo "[INFO] Aquecimento concluído! Servidor estável com $CURRENT_BOTS bots."
 echo "[INFO] Iniciando o ciclo senoidal (Min: $MIN | Max: $MAX | Passo: ${STEP}s)..."
 
@@ -102,8 +118,8 @@ PY
     if [ "$bots" -gt "$CURRENT_BOTS" ]; then
         for ((i=CURRENT_BOTS; i<bots; i++)); do
             RANDOM_BOT=${BOT_LIST[$RANDOM % ${#BOT_LIST[@]}]}
-            # CORREÇÃO CRÍTICA DE SINTAXE MANTIDA NO LOOP
             printf "\xff\xff\xff\xffrcon %s addbot %s 4 free 0 bot_%s\n" "$RCON_PASS" "$RANDOM_BOT" "$i" | nc -u -w1 "$HOST" "$PORT" >/dev/null 2>&1 || true
+            atualizar_metrica_bots $((i+1))
             sleep 1
         done
 
@@ -111,12 +127,14 @@ PY
     elif [ "$bots" -lt "$CURRENT_BOTS" ]; then
         for ((i=CURRENT_BOTS-1; i>=bots; i--)); do
             printf "\xff\xff\xff\xffrcon %s kick bot_%s\n" "$RCON_PASS" "$i" | nc -u -w1 "$HOST" "$PORT" >/dev/null 2>&1 || true
+            atualizar_metrica_bots "$i"
             sleep 0.2
         done
     fi
 
-    # Atualiza o total e imprime o log do instante
+    # Atualiza o total, grava a métrica e imprime o log do instante
     CURRENT_BOTS="$bots"
+    atualizar_metrica_bots "$CURRENT_BOTS"
     echo "$(date '+%H:%M:%S') -> Bots no mapa: $CURRENT_BOTS (Alvo da senoide: $bots)"
 
     # Aguarda o intervalo (STEP) antes de recalcular
